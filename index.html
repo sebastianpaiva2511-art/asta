@@ -70,6 +70,8 @@
   .charla p{display:grid;grid-template-columns:5.2em 1fr;gap:8px}
   .charla span{color:var(--suave)}
   .charla b{font-weight:400;word-break:break-word}
+  .charla p[hidden]{display:none}
+  .charla a{color:var(--cian)}
   .escribir{display:flex;gap:8px;margin-top:12px}
   .escribir input{
     flex:1;min-width:0;background:transparent;border:1px solid var(--linea);color:var(--texto);
@@ -118,8 +120,9 @@
   <section class="charla" aria-label="Conversación con Asta">
     <p><span>Tú</span><b id="dicho">—</b></p>
     <p><span>Asta</span><b id="respuesta">—</b></p>
+    <p id="filaEnlaces" hidden><span>Enlace</span><b id="enlaces"></b></p>
     <div class="escribir">
-      <input id="entradaTexto" type="text" placeholder="Escríbele a Asta: hora, batería, horario…" autocomplete="off" enterkeyhint="send">
+      <input id="entradaTexto" type="text" placeholder="Escríbele a Asta: hora, batería, notas, cuentas, busca…" autocomplete="off" enterkeyhint="send">
       <button id="btnEnviar" class="btn-texto" type="button">Enviar</button>
     </div>
   </section>
@@ -146,6 +149,12 @@
      ========================================================== */
   const IDIOMA = 'es-419';                 // 'es-ES' (España), 'es-MX', 'es-419' (Latinoamérica)...
   const CLAVE_HORARIO = 'asta.horario.v1';
+  const CLAVE_NOTAS = 'asta.notas.v1';
+  const MAX_NOTAS = 200;                   // límite de notas guardadas
+  const MAX_CARACTERES_NOTA = 500;
+  const TIEMPO_MAXIMO_BUSQUEDA = 9000;     // ms antes de rendirse si internet va lento
+  const URL_BUSCADOR = 'https://duckduckgo.com/?q=';   // para el enlace "buscar en la web"
+  const API_WIKIPEDIA = 'https://es.wikipedia.org/w/api.php';  // gratis, sin clave
 
   // HORARIO DE EJEMPLO: edítalo aquí o desde el botón "Editar horario".
   // Formato: "día: actividad; actividad; actividad" (una línea por día).
@@ -165,6 +174,7 @@ domingo: Descanso`;
   const elMic = $('mic'), elEstado = $('estado'), elConexion = $('conexion');
   const elDicho = $('dicho'), elRespuesta = $('respuesta');
   const elEntrada = $('entradaTexto');
+  const elFilaEnlaces = $('filaEnlaces'), elEnlaces = $('enlaces');
 
   /* ==========================================================
      3. ESTADO VISUAL Y CONEXIÓN
@@ -261,31 +271,251 @@ domingo: Descanso`;
     return `Hoy es ${nombreHoy}. ${actividades.join('. ')}.`;
   }
 
-  // Tabla de comandos: el orden importa ("horario" se revisa antes que "hora").
+  // --- Comando: fecha ---
+  function comandoFecha() {
+    const fecha = new Date().toLocaleDateString(IDIOMA, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+    return `Hoy es ${fecha}.`;
+  }
+
+  // --- Comando: hora exacta + fecha + batería ---
+  async function comandoResumen() {
+    const ahora = new Date();
+    const hora = ahora.toLocaleTimeString(IDIOMA, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+    const bateria = await comandoBateria();
+    return `La hora exacta es ${hora}. ${comandoFecha()} ${bateria}`;
+  }
+
+  // --- Notas y recordatorios (se guardan en este navegador) ---
+  function leerNotas() {
+    try {
+      const notas = JSON.parse(localStorage.getItem(CLAVE_NOTAS) || '[]');
+      return Array.isArray(notas) ? notas : [];
+    } catch (e) { return []; }
+  }
+  function guardarListaNotas(notas) {
+    try { localStorage.setItem(CLAVE_NOTAS, JSON.stringify(notas)); return true; }
+    catch (e) { return false; }
+  }
+
+  // Devuelve lo que viene DESPUÉS del comando, respetando mayúsculas y tildes originales.
+  function colaDelTexto(original, limpio, largoPrefijo) {
+    const base = original.trim().length === limpio.length ? original.trim() : limpio;
+    return base.slice(largoPrefijo);
+  }
+
+  const PATRON_GUARDAR_NOTA = /^(?:por favor\s+)?(?:anota(?:r)?|apunta(?:r)?|guarda(?:\s+(?:una|la))?\s+nota|crea(?:\s+una)?\s+nota|agrega(?:\s+una)?\s+nota|nota|recuerdame|recordatorio)\b/;
+
+  function comandoGuardarNota(original, limpio) {
+    const m = PATRON_GUARDAR_NOTA.exec(limpio);
+    const texto = colaDelTexto(original, limpio, m[0].length)
+      .replace(/^[\s,:;-]*(?:(?:que|de|sobre)\s+)?/i, '').trim();
+    if (!texto) return 'Dime qué quieres que anote. Por ejemplo: anota comprar pan.';
+
+    const notas = leerNotas();
+    if (notas.length >= MAX_NOTAS) return 'Tienes demasiadas notas. Borra algunas y vuelve a intentar.';
+    notas.push({ texto: texto.slice(0, MAX_CARACTERES_NOTA), creada: new Date().toISOString() });
+    if (!guardarListaNotas(notas)) return 'No pude guardar la nota en este navegador.';
+    return `Listo, anoté: ${texto.slice(0, MAX_CARACTERES_NOTA)}. Tienes ${notas.length} ${notas.length === 1 ? 'nota' : 'notas'}.`;
+  }
+
+  function comandoLeerNotas() {
+    const notas = leerNotas();
+    if (!notas.length) return 'No tienes notas guardadas.';
+    const lista = notas.map((n, i) => `${i + 1}: ${n.texto}`).join('. ');
+    return `Tienes ${notas.length} ${notas.length === 1 ? 'nota' : 'notas'}. ${lista}.`;
+  }
+
+  function comandoBorrarNota(original, limpio) {
+    const notas = leerNotas();
+    if (!notas.length) return 'No tienes notas para borrar.';
+    const m = /(\d+|ultima)\s*$/.exec(limpio);
+    const pos = m ? (m[1] === 'ultima' ? notas.length : parseInt(m[1], 10)) : 0;
+    if (pos < 1 || pos > notas.length) return `No existe esa nota. Tienes ${notas.length}.`;
+    const [borrada] = notas.splice(pos - 1, 1);
+    return guardarListaNotas(notas) ? `Borré la nota ${pos}: ${borrada.texto}.` : 'No pude borrar la nota.';
+  }
+
+  function comandoBorrarTodasNotas() {
+    return guardarListaNotas([]) ? 'Listo, borré todas tus notas.' : 'No pude borrar las notas.';
+  }
+
+  // --- Calculadora (sin eval: analizador matemático propio y seguro) ---
+  // Entiende: 5 + 3, 12 por 4, 20 entre 5, 2 elevado a 3, 15% de 200, raíz cuadrada de 81...
+  function interpretarCuenta(limpio) {
+    const clave = /^(?:por favor\s+)?(?:calcula(?:r|me)?|cuanto\s+(?:es|son|da|seria)|resuelve|resultado\s+de)\b/;
+    const esCuanto = /^(?:por favor\s+)?cuanto\s/.test(limpio);
+    const t = limpio.replace(clave, '')
+      .replace(/[¿?=]/g, '')
+      .replace(/×/g, '*').replace(/÷/g, '/')
+      .replace(/(\d)\s*(?:punto|coma)\s*(\d)/g, '$1.$2')
+      .replace(/(\d),(\d)/g, '$1.$2')                         // coma decimal: 3,5 -> 3.5
+      .replace(/(\d+(?:\.\d+)?)\s*(?:%|por\s+ciento)\s*de\s*(\d+(?:\.\d+)?)/g, '($1/100)*$2')
+      .replace(/raiz\s+(?:cuadrada\s+)?de\s*(\d+(?:\.\d+)?)/g, '($1^0.5)')
+      .replace(/\bal\s+cuadrado\b/g, '^2').replace(/\bal\s+cubo\b/g, '^3')
+      .replace(/\belevado\s+a\s+(?:la\s+|el\s+)?/g, '^')
+      .replace(/\bmultiplicado\s+por\b/g, '*')
+      .replace(/\bdividido\s+(?:entre|por)\b/g, '/')
+      .replace(/\bmas\b/g, '+').replace(/\bmenos\b/g, '-')
+      .replace(/\bpor\b/g, '*').replace(/\bentre\b/g, '/')
+      .replace(/(\d)\s*x\s*(\d)/g, '$1*$2')
+      .replace(/\s+/g, '');
+    // "cuánto es la capital de Francia" NO es una cuenta: "cuánto es" solo cuenta si hay números.
+    const tieneClave = clave.test(limpio) && (!esCuanto || /\d/.test(t));
+    const valida = /^[\d+\-*/^().]+$/.test(t) && /\d/.test(t) && (tieneClave || /[+\-*/^]/.test(t));
+    return { tieneClave, expr: valida ? t : null };
+  }
+
+  function evaluarExpresion(expr) {
+    const fichas = expr.match(/\d+(?:\.\d+)?|[+\-*/^()]/g);
+    if (!fichas || fichas.join('') !== expr) throw new Error('sintaxis');
+    let i = 0;
+    const ver = () => fichas[i], tomar = () => fichas[i++];
+
+    function suma() {
+      let v = producto();
+      while (ver() === '+' || ver() === '-') { const op = tomar(); const r = producto(); v = op === '+' ? v + r : v - r; }
+      return v;
+    }
+    function producto() {
+      let v = unario();
+      while (ver() === '*' || ver() === '/') {
+        const op = tomar(); const r = unario();
+        if (op === '/') { if (r === 0) throw new Error('cero'); v /= r; } else v *= r;
+      }
+      return v;
+    }
+    function unario() {
+      if (ver() === '-') { tomar(); return -unario(); }
+      if (ver() === '+') { tomar(); return unario(); }
+      return potencia();
+    }
+    function potencia() {
+      const base = primario();
+      if (ver() === '^') { tomar(); return Math.pow(base, unario()); }
+      return base;
+    }
+    function primario() {
+      const f = tomar();
+      if (f === '(') { const v = suma(); if (tomar() !== ')') throw new Error('sintaxis'); return v; }
+      if (f !== undefined && /^\d/.test(f)) return parseFloat(f);
+      throw new Error('sintaxis');
+    }
+
+    const resultado = suma();
+    if (i !== fichas.length) throw new Error('sintaxis');
+    return resultado;
+  }
+
+  function comandoCalcular(original, limpio) {
+    const { expr } = interpretarCuenta(limpio);
+    if (!expr) return 'No entendí la operación. Prueba: cuánto es 12 por 3.';
+    try {
+      const r = evaluarExpresion(expr);
+      if (!Number.isFinite(r) || Math.abs(r) > 1e15) return 'El resultado es demasiado grande.';
+      return `El resultado es ${Number(r.toFixed(8)).toLocaleString(IDIOMA, { maximumFractionDigits: 8 })}.`;
+    } catch (e) {
+      return e.message === 'cero' ? 'No se puede dividir entre cero.' : 'No entendí la operación. Prueba: cuánto es 12 por 3.';
+    }
+  }
+
+  // --- Comando: ayuda ---
+  function comandoAyuda() {
+    return 'Puedo decirte la hora, la fecha y la batería; leer tu horario; guardar y leer notas; hacer cuentas; y buscar en internet con "busca" o "qué es".';
+  }
+
+  const MENSAJE_SIN_CONEXION =
+    'Estoy sin conexión, así que no puedo buscar en internet. Sin internet puedo decirte la hora, la fecha, la batería, tu horario, guardar notas y hacer cuentas.';
+
+  // Tabla de comandos: el orden importa (se usa el primero que coincida).
   const COMANDOS = [
-    { patron: /\bhorario\b|que me toca|que tengo hoy/, accion: comandoHorario },
-    { patron: /bateria|carga del (telefono|celular)/,   accion: comandoBateria },
-    { patron: /\bhora\b|que hora es/,                    accion: comandoHora }
+    { patron: PATRON_GUARDAR_NOTA,                                                accion: comandoGuardarNota },
+    { patron: /(?:borra|elimina|limpia|vacia)\w*\s+(?:todas\s+)?(?:las\s+|mis\s+)?(?:notas|recordatorios)\b/, accion: comandoBorrarTodasNotas },
+    { patron: /(?:borra|elimina|quita)\w*\s+(?:la\s+)?(?:nota|recordatorio)\s+(?:numero\s+)?(?:\d+|ultima)\s*$/, accion: comandoBorrarNota },
+    { patron: /\b(?:lee|leer|dime|muestra|mostrar|cuales)\b.*\b(?:notas|recordatorios)\b|^(?:mis\s+)?(?:notas|recordatorios)$/, accion: comandoLeerNotas },
+    { patron: { test: l => { const c = interpretarCuenta(l); return c.tieneClave || c.expr !== null; } }, accion: comandoCalcular },
+    { patron: /^(?:ayuda|que puedes hacer|comandos|que sabes hacer)\b/,             accion: comandoAyuda },
+    { patron: /^(?:por favor\s+)?(?:busca\w*|investiga|googlea|averigua|consulta|cuentame|explicame|(?:que|quien|quienes)\s+(?:es|son|fue|fueron|era)|informacion\s+(?:sobre|de))\b/, accion: (o, l) => consultarMotorEnLinea(o, l) },
+    { patron: /\bhorario\b|que me toca|que tengo hoy/,                              accion: comandoHorario },
+    { patron: /hora exacta|fecha y hora|hora y fecha|hora.*fecha|resumen/,          accion: comandoResumen },
+    { patron: /bateria|carga del (telefono|celular)/,                               accion: comandoBateria },
+    { patron: /\bfecha\b|que dia es|a cuanto estamos/,                              accion: comandoFecha },
+    { patron: /\bhora\b|que hora es/,                                               accion: comandoHora }
   ];
 
   /* ==========================================================
-     6. MODO EN LÍNEA  (PREPARADO, AÚN SIN MOTOR)
+     6. MODO EN LÍNEA (Wikipedia en español: gratis y sin claves)
      ========================================================== */
-  // >>>>>>>>>>>>>>>>>>>>  AQUÍ CONECTARÁS TU API EXTERNA  <<<<<<<<<<<<<<<<<<<<
-  // Se llama solo cuando hay internet y la orden NO es un comando local.
-  // Recibe el texto que dijiste y debe devolver (como texto) la respuesta.
-  // Ejemplo futuro:
-  //   const r = await fetch('https://tu-api.com/consulta', {
-  //     method: 'POST',
-  //     headers: { 'Content-Type': 'application/json' },
-  //     body: JSON.stringify({ pregunta: textoUsuario })
-  //   });
-  //   const datos = await r.json();
-  //   return datos.respuesta;
-  async function consultarMotorEnLinea(textoUsuario) {
-    return 'Modo en línea activo, aún falta conectar el motor de búsqueda';
+  // Se llama cuando dices "busca...", "qué es...", o cuando la orden NO es un comando local.
+  // Para usar otra API en el futuro, cambia solo la función buscarEnWikipedia().
+
+  function mostrarEnlaces(lista) {
+    elEnlaces.textContent = '';
+    lista.forEach(({ texto, url }) => {
+      if (!/^https:\/\//.test(url)) return;
+      if (elEnlaces.childNodes.length) elEnlaces.append(' · ');
+      const a = document.createElement('a');
+      a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.textContent = texto;
+      elEnlaces.append(a);
+    });
+    elFilaEnlaces.hidden = !elEnlaces.childNodes.length;
   }
-  // >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+  const ocultarEnlaces = () => mostrarEnlaces([]);
+
+  // Quita las palabras de mando ("busca en internet qué es...") y deja solo el tema.
+  function extraerTema(original, limpio) {
+    let t = limpio;
+    [
+      /^por favor\s+/,
+      /^(?:busca\w*|investiga|googlea|averigua|consulta|cuentame|explicame|dime)(?:\s+|$)/,
+      /^(?:en|por)\s+(?:internet|google|la web|wikipedia|el navegador)\s+/,
+      /^(?:(?:la\s+)?informacion|info|datos|algo|noticias)\s+(?:sobre|acerca de|de|del)\s+/,
+      /^(?:que|quien|quienes)\s+(?:es|son|fue|fueron|era)\s+/,
+      /^(?:sobre|acerca de|de)\s+/,
+      /^(?:el|la|los|las|un|una)\s+/
+    ].forEach(re => { t = t.replace(re, ''); });
+    const base = original.trim().length === limpio.length ? original.trim() : limpio;
+    return base.slice(limpio.length - t.length).replace(/^[\s¿¡]+|[\s?!¡.]+$/g, '').trim();
+  }
+
+  async function buscarEnWikipedia(tema) {
+    const control = new AbortController();
+    const reloj = setTimeout(() => control.abort(), TIEMPO_MAXIMO_BUSQUEDA);
+    try {
+      const params = new URLSearchParams({
+        action: 'query', format: 'json', origin: '*', redirects: '1',
+        generator: 'search', gsrsearch: tema, gsrlimit: '1',
+        prop: 'extracts|info', exintro: '1', explaintext: '1', exsentences: '3', inprop: 'url'
+      });
+      const r = await fetch(`${API_WIKIPEDIA}?${params}`, { signal: control.signal });
+      if (!r.ok) throw new Error('http ' + r.status);
+      const datos = await r.json();
+      const pagina = datos.query && Object.values(datos.query.pages)[0];
+      if (!pagina || !pagina.extract) return null;
+      let texto = pagina.extract.replace(/\s+/g, ' ').trim();
+      if (texto.length > 420) texto = texto.slice(0, 420).replace(/[^.]*$/, '').trim() || texto.slice(0, 420) + '…';
+      return { titulo: pagina.title, texto, url: pagina.fullurl };
+    } finally {
+      clearTimeout(reloj);
+    }
+  }
+
+  async function consultarMotorEnLinea(textoUsuario, limpio = normalizar(textoUsuario)) {
+    if (!navigator.onLine) return MENSAJE_SIN_CONEXION;
+
+    const tema = extraerTema(textoUsuario, limpio);
+    if (!tema) return 'Dime qué quieres que busque. Por ejemplo: busca qué es la fotosíntesis.';
+    const enlaceWeb = { texto: 'Buscar en la web', url: URL_BUSCADOR + encodeURIComponent(tema) };
+    mostrarEnlaces([enlaceWeb]);
+
+    try {
+      const r = await buscarEnWikipedia(tema);
+      if (!r) return `No encontré nada sobre ${tema} en Wikipedia. Te dejé un enlace para buscarlo en la web.`;
+      mostrarEnlaces([{ texto: 'Leer más en Wikipedia', url: r.url }, enlaceWeb]);
+      return `${r.titulo}. ${r.texto}`;
+    } catch (e) {
+      return 'No pude conectarme a internet para buscar. Revisa tu conexión y vuelve a intentar.';
+    }
+  }
 
   /* ==========================================================
      7. CEREBRO: decide qué hacer con lo que dijiste
@@ -293,18 +523,21 @@ domingo: Descanso`;
   async function procesar(textoUsuario) {
     setEstado('procesando');
     elDicho.textContent = textoUsuario;
+    ocultarEnlaces();
     const limpio = normalizar(textoUsuario);
 
     let respuesta;
-    const comando = COMANDOS.find(c => c.patron.test(limpio));
-
-    if (comando) {
-      respuesta = await comando.accion();            // rápido y local
-    } else if (navigator.onLine) {
-      try { respuesta = await consultarMotorEnLinea(textoUsuario); }
-      catch (e) { respuesta = 'Falló la consulta en línea.'; }
-    } else {
-      respuesta = 'Estoy sin conexión. Solo puedo decirte la hora, la batería o tu horario.';
+    try {
+      const comando = COMANDOS.find(c => c.patron.test(limpio));
+      if (comando) {
+        respuesta = await comando.accion(textoUsuario, limpio);   // comandos locales (y "busca...")
+      } else if (navigator.onLine) {
+        respuesta = await consultarMotorEnLinea(textoUsuario, limpio);   // cualquier otra cosa: internet
+      } else {
+        respuesta = MENSAJE_SIN_CONEXION;
+      }
+    } catch (e) {
+      respuesta = 'Algo salió mal con esa orden. Intenta de nuevo.';
     }
     hablar(respuesta);
   }
