@@ -72,6 +72,7 @@
   .charla b{font-weight:400;word-break:break-word}
   .charla p[hidden]{display:none}
   .charla a{color:var(--cian)}
+  #horarioVista{white-space:pre-line}
   .escribir{display:flex;gap:8px;margin-top:12px}
   .escribir input{
     flex:1;min-width:0;background:transparent;border:1px solid var(--linea);color:var(--texto);
@@ -120,6 +121,7 @@
   <section class="charla" aria-label="Conversación con Asta">
     <p><span>Tú</span><b id="dicho">—</b></p>
     <p><span>Asta</span><b id="respuesta">—</b></p>
+    <p id="filaHorario" hidden><span>Horario</span><b id="horarioVista"></b></p>
     <p id="filaEnlaces" hidden><span>Enlace</span><b id="enlaces"></b></p>
     <div class="escribir">
       <input id="entradaTexto" type="text" placeholder="Escríbele a Asta: hora, batería, notas, cuentas, busca…" autocomplete="off" enterkeyhint="send">
@@ -175,6 +177,7 @@ domingo: Descanso`;
   const elDicho = $('dicho'), elRespuesta = $('respuesta');
   const elEntrada = $('entradaTexto');
   const elFilaEnlaces = $('filaEnlaces'), elEnlaces = $('enlaces');
+  const elFilaHorario = $('filaHorario'), elHorarioVista = $('horarioVista');
 
   /* ==========================================================
      3. ESTADO VISUAL Y CONEXIÓN
@@ -256,19 +259,221 @@ domingo: Descanso`;
     catch (e) { return HORARIO_EJEMPLO; }
   }
 
-  function comandoHorario() {
-    const dias = ['domingo', 'lunes', 'martes', 'miercoles', 'jueves', 'viernes', 'sabado'];
-    const hoy = dias[new Date().getDay()];
-    const linea = leerTextoHorario().split('\n').find(l => {
-      const i = l.indexOf(':');
-      return i > 0 && normalizar(l.slice(0, i)) === hoy;
-    });
-    const nombreHoy = new Date().toLocaleDateString(IDIOMA, { weekday: 'long' });
-    if (!linea) return `Hoy es ${nombreHoy} y no hay nada en tu horario.`;
+  const DIAS = ['domingo', 'lunes', 'martes', 'miercoles', 'jueves', 'viernes', 'sabado'];
+  const NOMBRE_DIA = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
+  let horarioAnterior = null;   // para "deshacer"
 
-    const actividades = linea.slice(linea.indexOf(':') + 1)
-      .split(';').map(a => a.trim()).filter(Boolean);
-    return `Hoy es ${nombreHoy}. ${actividades.join('. ')}.`;
+  // Día mencionado en la frase (0 = domingo). Sin mención: hoy.
+  // "de la mañana" es una hora, no el día de mañana.
+  function diaPedido(limpio) {
+    const t = limpio.replace(/\b(?:de|por|en) la manana\b/g, '');
+    const nombrado = DIAS.findIndex(d => new RegExp(`\\b${d}\\b`).test(t));
+    if (nombrado >= 0) return nombrado;
+    const hoy = new Date().getDay();
+    if (/\bpasado manana\b/.test(t)) return (hoy + 2) % 7;
+    if (/\bmanana\b/.test(t)) return (hoy + 1) % 7;
+    return hoy;
+  }
+
+  function indiceDeLinea(lineas, dia) {
+    return lineas.findIndex(l => {
+      const i = l.indexOf(':');
+      return i > 0 && normalizar(l.slice(0, i)) === DIAS[dia];
+    });
+  }
+
+  function actividadesDe(dia) {
+    const lineas = leerTextoHorario().split('\n');
+    const i = indiceDeLinea(lineas, dia);
+    if (i < 0) return [];
+    return lineas[i].slice(lineas[i].indexOf(':') + 1).split(';').map(a => a.trim()).filter(Boolean);
+  }
+
+  // Muestra el día en el panel de conversación.
+  function mostrarHorario(dia) {
+    const lista = actividadesDe(dia);
+    elHorarioVista.textContent = [NOMBRE_DIA[dia].toUpperCase(), ...(lista.length ? lista : ['Sin actividades'])].join('\n');
+    elFilaHorario.hidden = false;
+  }
+
+  function comandoHorario(dia = new Date().getDay()) {
+    const lista = actividadesDe(dia);
+    mostrarHorario(dia);
+    const intro = dia === new Date().getDay() ? `Hoy es ${NOMBRE_DIA[dia]}` : `El ${NOMBRE_DIA[dia]}`;
+    if (!lista.length) return `${intro} y no hay nada en tu horario.`;
+    return `${intro}. ${lista.join('. ')}.`;
+  }
+
+  /* --- Entender horas: "a las 3", "tres y media", "15:30", "5 p. m."... --- */
+  const NUMEROS = { una: 1, dos: 2, tres: 3, cuatro: 4, cinco: 5, seis: 6, siete: 7, ocho: 8, nueve: 9, diez: 10, once: 11, doce: 12 };
+  const NUM = `(?:\\d{1,2}|${Object.keys(NUMEROS).join('|')})`;
+  const PERIODO = '(?:a\\.?\\s?m\\.?|p\\.?\\s?m\\.?|(?:de|en|por) la (?:manana|tarde|noche|madrugada)|del (?:mediodia|dia))(?![a-z])';
+  const MINUTOS = '(?:\\s*[:.h]\\s*[0-5]\\d|\\s+y\\s+(?:media|cuarto|[0-5]?\\d)\\b|\\s+menos\\s+cuarto)';
+  const PATRON_HORA = new RegExp(
+    `(?:\\b(?:a|para|desde)\\s+)?(?:` +
+      `\\blas?\\s+${NUM}\\b${MINUTOS}?(?:\\s*${PERIODO})?(?:\\s+en punto)?` +
+      `|\\b\\d{1,2}:[0-5]\\d(?:\\s*${PERIODO})?` +
+      `|\\b${NUM}\\b${MINUTOS}?\\s*${PERIODO}` +
+    `)|(?:\\b(?:al|a)\\s+)?\\b(?:mediodia|medianoche)\\b`, 'g');
+
+  // Convierte el trozo encontrado a "HH:MM" (o null si la hora no existe).
+  function convertirHora(trozo) {
+    if (/mediodia$/.test(trozo) && !/\d|las?\s/.test(trozo)) return '12:00';
+    if (/medianoche/.test(trozo)) return '00:00';
+    const m = new RegExp(`\\b(${NUM})\\b`).exec(trozo);
+    let h = NUMEROS[m[1]] ?? parseInt(m[1], 10);
+    const resto = trozo.slice(m.index + m[1].length);
+    let min = 0, x;
+    if ((x = /^\s*[:.h]\s*(\d\d)/.exec(resto))) min = +x[1];
+    else if ((x = /^\s+y\s+(media|cuarto|\d{1,2})/.exec(resto))) min = x[1] === 'media' ? 30 : x[1] === 'cuarto' ? 15 : +x[1];
+    else if (/^\s+menos\s+cuarto/.test(resto)) { min = 45; h = h === 1 ? 12 : h - 1; }
+    if (h > 23 || min > 59) return null;
+
+    if (/p\.?\s?m|tarde|mediodia/.test(resto)) { if (h < 12 && !(h === 11 && /mediodia/.test(resto))) h += 12; }
+    else if (/noche/.test(resto)) { if (h === 12) h = 0; else if (h >= 5 && h < 12) h += 12; }
+    else if (/a\.?\s?m|manana|madrugada/.test(resto)) { if (h === 12) h = 0; }
+    else if (h >= 1 && h <= 6 && !/^0/.test(m[1])) h += 12;   // "a las 3" se entiende como 15:00
+    return `${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
+  }
+
+  /* --- Sacar el nombre de la actividad, conservando tildes --- */
+  const RELLENO_INICIO = /^(?:[\s,.:;-]+|(?:por favor|oye|quiero|quisiera|necesito|puedes|podrias|pon(?:er|me|le|ga|lo)?|agrega(?:r|me)?|anade|anadir|cambia(?:r|me)?|modifica(?:r)?|actualiza(?:r)?|programa(?:r)?|agenda(?:r)?|apunta(?:r)?|anota(?:r)?|mete(?:r)?|coloca(?:r)?|registra(?:r)?|mueve|mover|pasa(?:r)?|que|hay|tengo|tenemos|me toca|toca|voy a|voy al|sera|es|por|como|a|al|de|en|el|la|un|una|actividad|bloque)\b)/;
+  const RELLENO_FINAL = /(?:[\s,.:;-]+|\b(?:por favor|que|hay|tengo|en|a|de|el|la|para|por))$/;
+
+  function extraerActividad(texto, limpio) {
+    // Tapa horas, días y "en mi horario"; lo que queda es la actividad.
+    const tapar = t => '\u0001'.repeat(t.length);
+    const mascara = limpio
+      .replace(PATRON_HORA, tapar)
+      .replace(/(?:\b(?:en|a|al|de|del)\s+)?(?:\b(?:mi|el)\s+)?\b(?:horario|agenda)\b/g, tapar)
+      .replace(/(?:\b(?:el|para el|para|este|los)\s+)?\b(?:pasado manana|hoy|manana|lunes|martes|miercoles|jueves|viernes|sabados?|domingos?)\b/g, tapar);
+    const base = texto.length === limpio.length ? texto : limpio;
+    let resto = '';
+    for (let i = 0; i < mascara.length; i++) resto += mascara[i] === '\u0001' ? ' ' : base[i];
+    resto = resto.replace(/\s+/g, ' ').trim();
+
+    let antes;
+    do {
+      antes = resto;
+      const m = RELLENO_INICIO.exec(normalizar(resto));
+      if (m) resto = resto.slice(m[0].length).trim();
+      const f = RELLENO_FINAL.exec(normalizar(resto));
+      if (f) resto = resto.slice(0, f.index).trim();
+    } while (resto !== antes);
+    return resto.replace(/;/g, ',').slice(0, 80);
+  }
+
+  function guardarHorario(texto) {
+    try { localStorage.setItem(CLAVE_HORARIO, texto); return true; }
+    catch (e) { return false; }
+  }
+
+  /* --- Agregar o cambiar un bloque --- */
+  function ponerBloque(dia, hora, actividad, modo) {
+    const anterior = leerTextoHorario();
+    const lineas = anterior.split('\n');
+    const horaDe = a => { const m = /^(\d{1,2}):(\d{2})/.exec(a); return m ? m[1].padStart(2, '0') + ':' + m[2] : '99:99'; };
+    const sinHora = a => normalizar(a.replace(/^\d{1,2}:\d{2}\s*/, ''));
+
+    let lista = actividadesDe(dia).filter(a => normalizar(a) !== 'descanso');
+    const reemplazadas = modo === 'agregar' ? [] : lista.filter(a => horaDe(a) === hora && sinHora(a) !== normalizar(actividad));
+    lista = lista.filter(a => !reemplazadas.includes(a));
+    if (modo === 'mover') lista = lista.filter(a => sinHora(a) !== normalizar(actividad));
+    if (!lista.some(a => horaDe(a) === hora && sinHora(a) === normalizar(actividad))) lista.push(`${hora} ${actividad}`);
+    lista.sort((a, b) => horaDe(a).localeCompare(horaDe(b)));
+
+    const nueva = `${NOMBRE_DIA[dia]}: ${lista.join('; ')}`;
+    const i = indiceDeLinea(lineas, dia);
+    if (i >= 0) lineas[i] = nueva; else lineas.push(nueva);
+    if (!guardarHorario(lineas.join('\n'))) return 'No pude guardar el horario en este navegador.';
+
+    horarioAnterior = anterior;
+    mostrarHorario(dia);
+    const cambio = reemplazadas.length
+      ? ` Reemplacé ${reemplazadas.map(a => a.replace(/^\d{1,2}:\d{2}\s*/, '')).join(' y ')}.` : '';
+    return `Listo, guardé el ${NOMBRE_DIA[dia]} a las ${hora}: ${actividad}.${cambio} Si está mal, di "deshacer".`;
+  }
+
+  function deshacerHorario() {
+    if (horarioAnterior === null) return 'No hay cambios recientes en el horario para deshacer.';
+    if (!guardarHorario(horarioAnterior)) return 'No pude deshacer el cambio.';
+    horarioAnterior = null;
+    elFilaHorario.hidden = true;
+    return 'Listo, deshice el último cambio del horario.';
+  }
+
+  /* --- Decide si la frase habla del horario. Devuelve una función o null --- */
+  function interpretarHorario(texto, limpio, esPregunta) {
+    const propio = /\bmi (?:horario|agenda)\b|que (?:me )?toca|que tengo|lo que tengo/.test(limpio);
+    if (PATRON_BUSQUEDA.test(limpio) && !propio) return null;   // "busca..." sigue yendo a internet
+
+    if (/^(?:por favor )?(?:deshacer|deshaz)\b/.test(limpio)) return deshacerHorario;
+
+    const dia = diaPedido(limpio);
+    const horas = limpio.match(PATRON_HORA) || [];
+    const nombra = /\b(?:horario|agenda)\b/.test(limpio);
+    const inicio = limpio.replace(/^(?:(?:por favor|oye|hoy|manana|el \w+|quiero|quisiera|necesito|puedes|podrias) )+/, '');
+    const ordenPoner = /^(?:pon(?:er|me|le|ga)?|agrega(?:r|me)?|anade|anadir|programa(?:r)?|agenda(?:r)?|apunta(?:r)?|anota(?:r)?|mete(?:r)?|coloca(?:r)?|registra(?:r)?|mueve|mover|pasa(?:r)?|cambia(?:r|me)?|modifica(?:r)?|actualiza(?:r)?)\b/.test(inicio);
+    const pregunta = esPregunta || (!ordenPoner &&
+      (/^(?:que|a que|cual|cuando|tengo algo|hay algo)\b/.test(inicio) || /\bque (?:tengo|hay|toca|me toca)$/.test(limpio)));
+
+    const abrir = mensaje => () => { abrirEditor(); return mensaje; };
+
+    if (/^(?:borra|elimina|quita|cancela)\w*\b/.test(inicio) && !/\b(?:nota|notas|recordatorios?)\b/.test(limpio) && (nombra || horas.length)) {
+      return abrir('Abrí el editor. Borra el bloque que quieras y toca Guardar.');
+    }
+    if (!horas.length && nombra && /\b(?:edit|cambi|modific|actualiz|abr[ei]|ajust|configur)\w*/.test(limpio)) {
+      return abrir('Abrí el editor de horario. Haz tus cambios y toca Guardar.');
+    }
+
+    if (horas.length && !pregunta) {
+      const frasePropia = ordenPoner || nombra || /\b(?:tengo|tenemos|hay|toca|voy)\b/.test(limpio) ||
+        new RegExp(`^(?:${PATRON_HORA.source})`).test(inicio);
+      if (!frasePropia) return null;
+      if (horas.length > 1) return () => 'Escuché más de una hora. Dime un bloque a la vez, por ejemplo: a las 3 tengo gimnasio.';
+      const hora = convertirHora(horas[0]);
+      const actividad = extraerActividad(texto, limpio);
+      if (!hora) return () => 'No entendí bien la hora. ¿Puedes repetirla?';
+      if (!actividad) return () => `Entendí las ${hora}, pero no la actividad. Repite, por ejemplo: a las ${hora} tengo gimnasio.`;
+      const modo = /^(?:agrega|anade|anadir)/.test(inicio) ? 'agregar' : /^(?:mueve|mover|pasa)/.test(inicio) ? 'mover' : 'poner';
+      return () => ponerBloque(dia, hora, actividad, modo);
+    }
+    if (horas.length) {   // pregunta con hora: "¿qué tengo a las 3?"
+      const hora = convertirHora(horas[0]);
+      return () => {
+        mostrarHorario(dia);
+        const en = actividadesDe(dia).filter(a => a.padStart(5, '0').startsWith(hora));
+        return en.length ? `El ${NOMBRE_DIA[dia]}: ${en.join('. ')}.` : `El ${NOMBRE_DIA[dia]} no tienes nada a las ${hora}.`;
+      };
+    }
+
+    const cuando = /^(?:a que hora|cuando) (?:tengo|me toca|toca) (.+)$/.exec(inicio);
+    if (cuando) {
+      const buscada = cuando[1].replace(/\b(?:hoy|manana|el \w+)$/, '').trim();
+      return () => {
+        const hallados = [];
+        DIAS.forEach((_, d) => actividadesDe(d).forEach(a => {
+          if (normalizar(a).includes(buscada)) hallados.push(`${NOMBRE_DIA[d]} ${a}`);
+        }));
+        return hallados.length ? `${hallados.join('. ')}.` : `No encontré ${buscada} en tu horario.`;
+      };
+    }
+
+    if (ordenPoner && !/\bnota/.test(limpio) && /^(?:pon|agrega|anade|anadir|programa|agenda|mete|coloca)/.test(inicio)) {
+      return () => 'Me falta la hora. Repite, por ejemplo: a las 3 tengo gimnasio.';
+    }
+
+    if (nombra && /\bsemana\b/.test(limpio)) {
+      return () => {
+        const semana = leerTextoHorario();
+        elHorarioVista.textContent = semana; elFilaHorario.hidden = false;
+        return `Tu horario de la semana. ${semana.replace(/\n+/g, '. ')}.`;
+      };
+    }
+    if (nombra || /que (?:me )?toca|que (?:tengo|hay) (?:hoy|manana|para|el (?:lunes|martes|miercoles|jueves|viernes|sabado|domingo))|que tengo$|lo que tengo|mis (?:clases|actividades)/.test(limpio)) {
+      return () => comandoHorario(dia);
+    }
+    return null;
   }
 
   // --- Comando: fecha ---
@@ -420,22 +625,35 @@ domingo: Descanso`;
 
   // --- Comando: ayuda ---
   function comandoAyuda() {
-    return 'Puedo decirte la hora, la fecha y la batería; leer tu horario; guardar y leer notas; hacer cuentas; y buscar en internet con "busca" o "qué es".';
+    return 'Puedo decirte la hora, la fecha y la batería; leer y editar tu horario, por ejemplo "a las 3 tengo gimnasio"; guardar y leer notas; hacer cuentas; y buscar en internet con "busca" o "qué es".';
   }
 
   const MENSAJE_SIN_CONEXION =
     'Estoy sin conexión, así que no puedo buscar en internet. Sin internet puedo decirte la hora, la fecha, la batería, tu horario, guardar notas y hacer cuentas.';
 
+  const PATRON_BUSQUEDA = /^(?:por favor\s+)?(?:busca\w*|investiga|googlea|averigua|consulta|cuentame|explicame|(?:que|quien|quienes)\s+(?:es|son|fue|fueron|era)|informacion\s+(?:sobre|de))\b/;
+  // Preguntas completas que sí vale la pena buscar sin decir "busca".
+  const PATRON_PREGUNTA = /^(?:como|donde|cuando|cual|cuales|cuanto|cuanta|cuantos|cuantas|por que|para que|que significa)\s+\S+\s+\S+/;
+  const MENSAJE_NO_ENTENDI =
+    'No entendí bien. ¿Puedes repetirlo? Si quieres que lo busque en internet, empieza con "busca".';
+
+  // Frases cortadas: "poner a las", "busca qué es el"...
+  const estaIncompleta = l =>
+    l.length < 3 ||
+    /\b(?:las|los|el|la|de|del|que|en|con|para|por|un|una|sobre|y)$/.test(l) && !/\b(?:por que|para que)$/.test(l) ||
+    /^(?:por favor )?(?:(?:busca\w*|investiga) )?(?:que|quien|quienes) (?:es|son|fue|fueron|era)$/.test(l) ||
+    /^(?:poner|pon|agrega|agregar|busca|buscar|a las?)$/.test(l);
+
   // Tabla de comandos: el orden importa (se usa el primero que coincida).
   const COMANDOS = [
-    { patron: PATRON_GUARDAR_NOTA,                                                accion: comandoGuardarNota },
+    { patron: { test: l => PATRON_GUARDAR_NOTA.test(l) && !/\b(?:en|a) (?:mi|el) (?:horario|agenda)\b/.test(l) }, accion: comandoGuardarNota },
     { patron: /(?:borra|elimina|limpia|vacia)\w*\s+(?:todas\s+)?(?:las\s+|mis\s+)?(?:notas|recordatorios)\b/, accion: comandoBorrarTodasNotas },
     { patron: /(?:borra|elimina|quita)\w*\s+(?:la\s+)?(?:nota|recordatorio)\s+(?:numero\s+)?(?:\d+|ultima)\s*$/, accion: comandoBorrarNota },
     { patron: /\b(?:lee|leer|dime|muestra|mostrar|cuales)\b.*\b(?:notas|recordatorios)\b|^(?:mis\s+)?(?:notas|recordatorios)$/, accion: comandoLeerNotas },
+    { patron: { test: (l, o, p) => interpretarHorario(o, l, p) !== null },           accion: (o, l, p) => interpretarHorario(o, l, p)() },
     { patron: { test: l => { const c = interpretarCuenta(l); return c.tieneClave || c.expr !== null; } }, accion: comandoCalcular },
     { patron: /^(?:ayuda|que puedes hacer|comandos|que sabes hacer)\b/,             accion: comandoAyuda },
-    { patron: /^(?:por favor\s+)?(?:busca\w*|investiga|googlea|averigua|consulta|cuentame|explicame|(?:que|quien|quienes)\s+(?:es|son|fue|fueron|era)|informacion\s+(?:sobre|de))\b/, accion: (o, l) => consultarMotorEnLinea(o, l) },
-    { patron: /\bhorario\b|que me toca|que tengo hoy/,                              accion: comandoHorario },
+    { patron: PATRON_BUSQUEDA,                                                      accion: (o, l) => consultarMotorEnLinea(o, l) },
     { patron: /hora exacta|fecha y hora|hora y fecha|hora.*fecha|resumen/,          accion: comandoResumen },
     { patron: /bateria|carga del (telefono|celular)/,                               accion: comandoBateria },
     { patron: /\bfecha\b|que dia es|a cuanto estamos/,                              accion: comandoFecha },
@@ -445,7 +663,7 @@ domingo: Descanso`;
   /* ==========================================================
      6. MODO EN LÍNEA (Wikipedia en español: gratis y sin claves)
      ========================================================== */
-  // Se llama cuando dices "busca...", "qué es...", o cuando la orden NO es un comando local.
+  // Se llama cuando dices "busca...", "qué es..." o haces una pregunta completa.
   // Para usar otra API en el futuro, cambia solo la función buscarEnWikipedia().
 
   function mostrarEnlaces(lista) {
@@ -524,17 +742,29 @@ domingo: Descanso`;
     setEstado('procesando');
     elDicho.textContent = textoUsuario;
     ocultarEnlaces();
-    const limpio = normalizar(textoUsuario);
+    elFilaHorario.hidden = true;
+
+    // Quita signos y el saludo ("oye Asta, ...") antes de interpretar.
+    const esPregunta = /\?\s*$/.test(textoUsuario) &&
+      !/^[\s¿]*(?:puedes|podr[ií]as)/i.test(textoUsuario);
+    const texto = textoUsuario.normalize('NFC')
+      .replace(/^[\s¿¡]+|[\s?!.,]+$/g, '')
+      .replace(/^(?:(?:oye|hola|ok)[\s,]+)?asta\b[\s,:]+/i, '')
+      .replace(/\s+/g, ' ');
+    const limpio = normalizar(texto);
+    const incompleta = estaIncompleta(limpio);
 
     let respuesta;
     try {
-      const comando = COMANDOS.find(c => c.patron.test(limpio));
+      // Una nota puede terminar en cualquier palabra: no se considera cortada.
+      const comando = (!incompleta || PATRON_GUARDAR_NOTA.test(limpio)) &&
+        COMANDOS.find(c => c.patron.test(limpio, texto, esPregunta));
       if (comando) {
-        respuesta = await comando.accion(textoUsuario, limpio);   // comandos locales (y "busca...")
-      } else if (navigator.onLine) {
-        respuesta = await consultarMotorEnLinea(textoUsuario, limpio);   // cualquier otra cosa: internet
+        respuesta = await comando.accion(texto, limpio, esPregunta);   // comandos locales (y "busca...")
+      } else if (!incompleta && PATRON_PREGUNTA.test(limpio)) {
+        respuesta = await consultarMotorEnLinea(texto, limpio);
       } else {
-        respuesta = MENSAJE_SIN_CONEXION;
+        respuesta = MENSAJE_NO_ENTENDI;
       }
     } catch (e) {
       respuesta = 'Algo salió mal con esa orden. Intenta de nuevo.';
@@ -547,6 +777,7 @@ domingo: Descanso`;
      ========================================================== */
   const Reconocimiento = window.SpeechRecognition || window.webkitSpeechRecognition;
   let rec = null;
+  const CONFIANZA_MINIMA = 0.45;   // por debajo de esto, Asta pide repetir
 
   const MENSAJES_ERROR = {
     'not-allowed': 'Permiso de micrófono denegado. Actívalo en los ajustes del navegador.',
@@ -569,12 +800,24 @@ domingo: Descanso`;
     rec.interimResults = false;
     rec.continuous = false;
 
-    let textoFinal = '', error = '';
+    let textoFinal = '', error = '', confianza = 0;
     rec.onstart = () => setEstado('escuchando');
-    rec.onresult = e => { textoFinal = e.results[0][0].transcript; };
+    rec.onresult = e => {
+      textoFinal = e.results[0][0].transcript;
+      confianza = e.results[0][0].confidence;
+    };
     rec.onerror = e => { error = e.error; };
     rec.onend = () => {
-      if (textoFinal) { procesar(textoFinal); return; }
+      // Algunos teléfonos informan confianza 0 cuando no la calculan: en ese caso se acepta.
+      const dudoso = confianza > 0 && confianza < CONFIANZA_MINIMA;
+      if (textoFinal.trim() && !dudoso) { procesar(textoFinal); return; }
+      if (dudoso) {
+        elDicho.textContent = textoFinal;
+        ocultarEnlaces();
+        elFilaHorario.hidden = true;
+        hablar('No te entendí bien. ¿Puedes repetirlo?');
+        return;
+      }
       setEstado('reposo');
       if (error) elRespuesta.textContent = MENSAJES_ERROR[error] || ('Error de voz: ' + error);
     };
@@ -587,20 +830,20 @@ domingo: Descanso`;
      ========================================================== */
   const elEditor = $('editor'), elTextoHorario = $('textoHorario');
 
-  $('btnHorario').addEventListener('click', () => {
+  function abrirEditor() {
     elTextoHorario.value = leerTextoHorario();
     elEditor.classList.add('abierto');
-  });
+  }
+  $('btnHorario').addEventListener('click', abrirEditor);
   $('btnCerrar').addEventListener('click', () => elEditor.classList.remove('abierto'));
   $('btnRestaurar').addEventListener('click', () => { elTextoHorario.value = HORARIO_EJEMPLO; });
   $('btnGuardar').addEventListener('click', () => {
-    try {
-      localStorage.setItem(CLAVE_HORARIO, elTextoHorario.value);
-      elRespuesta.textContent = 'Horario guardado.';
-    } catch (e) {
-      elRespuesta.textContent = 'No pude guardar el horario en este navegador.';
-    }
+    const anterior = leerTextoHorario();
     elEditor.classList.remove('abierto');
+    if (!guardarHorario(elTextoHorario.value)) { hablar('No pude guardar el horario en este navegador.'); return; }
+    horarioAnterior = anterior;
+    mostrarHorario(new Date().getDay());
+    hablar('Horario guardado.');
   });
 
   /* ==========================================================
